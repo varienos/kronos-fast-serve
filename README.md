@@ -93,24 +93,24 @@ for i in range(64):
     price = close
 print(json.dumps({
     "model": "mini", "barMs": bar_ms, "bars": bars, "horizon": 15,
-    "paths": 10, "temperature": 1.0, "topP": 0.9, "topK": 0, "seed": 20261127, "priority": "live"
+    "paths": 2, "temperature": 1.0, "topP": 0.9, "topK": 0, "seed": 20261127, "priority": "live"
 }))
 PY
 ```
 
-Response shape (one value per sampled path):
+Response shape (one value per sampled path; `paths: 2` example):
 
 ```json
 {
   "model": "mini",
   "horizon": 15,
-  "paths": 10,
+  "paths": 2,
   "lastBarOpenMs": 1764003780000,
   "lastClose": 60120.5,
-  "terminalClose": [60142.1],
-  "minLow": [59980.4],
-  "maxHigh": [60210.8],
-  "quoteVolumeSum": [1452000.0],
+  "terminalClose": [60142.1, 60095.4],
+  "minLow": [59980.4, 59960.0],
+  "maxHigh": [60210.8, 60180.2],
+  "quoteVolumeSum": [1452000.0, 1398400.0],
   "elapsedMs": 620
 }
 ```
@@ -232,7 +232,7 @@ For durable backtest/live replay parity, apply [`sdk/typescript/sql/kronos_repla
 
 ## Verification & Tests
 
-### Server (Pure Python stdlib — zero dependencies)
+### Server (Pure Python `>=3.12` stdlib — zero dependencies)
 ```bash
 python3 server/test_main.py
 ```

@@ -12,6 +12,7 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.ruff_cache/
 .venv/
 venv/
 
@@ -20,3 +21,4 @@ node_modules/
 dist/
 coverage/
 *.tsbuildinfo
+*.tgz

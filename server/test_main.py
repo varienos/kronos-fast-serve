@@ -22,6 +22,11 @@ import threading
 import time
 from collections.abc import Iterator
 
+if sys.version_info < (3, 12):  # noqa: UP036 — friendly guard for macOS system Python 3.9
+    raise SystemExit(
+        f"kronos-fast-serve requires Python >= 3.12 (running {sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro})"
+    )
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
@@ -100,9 +105,34 @@ def download_models_tests() -> None:
             load_available_models(env_spec="", hf_home=tmp) == ["mini", "small"],
         )
         check(
-            "download_models: explicit env overrides manifest",
-            load_available_models(env_spec="base", hf_home=tmp) == ["base"],
+            "download_models: explicit env may narrow baked manifest",
+            load_available_models(env_spec="mini", hf_home=tmp) == ["mini"],
         )
+        widened_rejected = False
+        try:
+            load_available_models(env_spec="base", hf_home=tmp)
+        except ValueError:
+            widened_rejected = True
+        check("download_models: explicit env cannot widen baked manifest", widened_rejected)
+
+        for label, bad_models in (("empty list", []), ("empty string element", [""]), ("csv inside list", ["mini,base"])):
+            rejected = False
+            try:
+                write_manifest(bad_models, hf_home=tmp)
+            except ValueError:
+                rejected = True
+            check(f"download_models: write_manifest rejects {label}", rejected)
+
+        manifest_file = os.path.join(tmp, "available_models.json")
+        for label, content in (("empty string entry", '{"models":[""]}'), ("csv entry", '{"models":["mini,base"]}')):
+            with open(manifest_file, "w", encoding="utf-8") as handle:
+                handle.write(content)
+            rejected = False
+            try:
+                load_available_models(env_spec="", hf_home=tmp)
+            except ValueError:
+                rejected = True
+            check(f"download_models: read_manifest rejects {label}", rejected)
 
 
 def validation_tests() -> None:

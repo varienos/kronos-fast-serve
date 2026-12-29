@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 
 from validation import MODELS
@@ -20,23 +21,28 @@ from validation import MODELS
 MANIFEST_FILENAME = "available_models.json"
 
 
+def validate_model_list(models: Sequence[str]) -> list[str]:
+    """Validate a non-empty sequence of exact model names without CSV splitting."""
+    if isinstance(models, str | bytes) or not isinstance(models, Sequence) or not models:
+        raise ValueError("model list must be a non-empty sequence of model names")
+    validated: list[str] = []
+    valid = ", ".join(MODELS)
+    for item in models:
+        if not isinstance(item, str) or item not in MODELS:
+            raise ValueError(f"unknown model '{item}'; expected one of: {valid}")
+        if item not in validated:
+            validated.append(item)
+    return validated
+
+
 def resolve_models(spec: str | None) -> list[str]:
-    """Parse a comma-separated model list; defaults to all supported models."""
+    """Parse a comma-separated model list; defaults to all supported models when empty/None."""
     if spec is None or not spec.strip():
         return list(MODELS)
-    selected: list[str] = []
-    for raw in spec.split(","):
-        name = raw.strip()
-        if not name:
-            continue
-        if name not in MODELS:
-            valid = ", ".join(MODELS)
-            raise ValueError(f"unknown model '{name}'; expected one of: {valid}")
-        if name not in selected:
-            selected.append(name)
-    if not selected:
-        raise ValueError("KRONOS_DOWNLOAD_MODELS must select at least one model")
-    return selected
+    parts = [raw.strip() for raw in spec.split(",") if raw.strip()]
+    if not parts:
+        raise ValueError("model spec must select at least one model")
+    return validate_model_list(parts)
 
 
 def manifest_path(hf_home: str | Path | None = None) -> Path:
@@ -45,8 +51,8 @@ def manifest_path(hf_home: str | Path | None = None) -> Path:
     return root / MANIFEST_FILENAME
 
 
-def write_manifest(models: list[str], hf_home: str | Path | None = None) -> Path:
-    validated = resolve_models(",".join(models))
+def write_manifest(models: Sequence[str], hf_home: str | Path | None = None) -> Path:
+    validated = validate_model_list(models)
     target = manifest_path(hf_home)
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_suffix(".json.tmp")
@@ -55,26 +61,42 @@ def write_manifest(models: list[str], hf_home: str | Path | None = None) -> Path
     return target
 
 
+def read_manifest(hf_home: str | Path | None = None) -> list[str] | None:
+    """Read and strictly validate ``<HF_HOME>/available_models.json`` if present."""
+    path = manifest_path(hf_home)
+    if not path.is_file():
+        return None
+    data = json.loads(path.read_text(encoding="utf-8"))
+    raw = data.get("models") if isinstance(data, dict) else None
+    if not isinstance(raw, list) or not raw:
+        raise ValueError(f"invalid model manifest at {path}")
+    return validate_model_list(raw)
+
+
 def load_available_models(
     *,
     env_spec: str | None = None,
     hf_home: str | Path | None = None,
 ) -> list[str]:
-    """Resolve models baked into the current environment.
+    """Resolve models enabled in the current environment.
 
-    Order: explicit ``KRONOS_AVAILABLE_MODELS`` env -> ``<HF_HOME>/available_models.json``
-    manifest written at build time -> all models in ``MODELS``.
+    If ``<HF_HOME>/available_models.json`` exists, it defines the upper bound of
+    baked weights: an explicit ``KRONOS_AVAILABLE_MODELS`` env var may narrow
+    that set, but cannot widen it to unbaked models.
     """
+    baked = read_manifest(hf_home)
     spec = os.environ.get("KRONOS_AVAILABLE_MODELS") if env_spec is None else env_spec
     if spec is not None and spec.strip():
-        return resolve_models(spec)
-    path = manifest_path(hf_home)
-    if path.is_file():
-        data = json.loads(path.read_text(encoding="utf-8"))
-        raw = data.get("models") if isinstance(data, dict) else None
-        if not isinstance(raw, list) or not all(isinstance(item, str) for item in raw) or not raw:
-            raise ValueError(f"invalid model manifest at {path}")
-        return resolve_models(",".join(raw))
+        requested = resolve_models(spec)
+        if baked is not None:
+            missing = [name for name in requested if name not in baked]
+            if missing:
+                raise ValueError(
+                    f"KRONOS_AVAILABLE_MODELS requests unbaked model(s): {', '.join(missing)}"
+                )
+        return requested
+    if baked is not None:
+        return baked
     return list(MODELS)
 
 

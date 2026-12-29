@@ -12,7 +12,7 @@ import time
 from collections.abc import Sequence
 from typing import Any
 
-from download_models import load_available_models, resolve_models
+from download_models import load_available_models, validate_model_list
 from validation import MODELS, ForecastRequest
 
 # Memory bound per ``predict_batch`` call; paths above it are sampled in chunks.
@@ -35,9 +35,7 @@ class Forecaster:
         if available_models is None:
             resolved = load_available_models()
         else:
-            if not available_models:
-                raise ValueError("available_models must not be empty")
-            resolved = resolve_models(",".join(available_models))
+            resolved = validate_model_list(available_models)
         self.threads = threads
         self.max_batch = max_batch
         self._available = list(resolved)
