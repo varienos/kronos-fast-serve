@@ -448,7 +448,17 @@ export class KronosClient {
     if (!Number.isInteger(horizon) || horizon < 1 || horizon > 120) {
       throw this.fail("invalid_request", "horizon must be within 1..120");
     }
-    const bars = request.bars.slice(-lookback);
+    const bars = request.bars.slice(-lookback).map((bar) =>
+      Object.freeze({
+        openMs: bar.openMs,
+        open: bar.open,
+        high: bar.high,
+        low: bar.low,
+        close: bar.close,
+        volume: bar.volume,
+        quoteVolume: bar.quoteVolume,
+      }),
+    );
     if (bars.length < KRONOS_MIN_BARS) {
       throw this.fail("invalid_request", `at least ${KRONOS_MIN_BARS} bars are required`);
     }

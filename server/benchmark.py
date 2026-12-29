@@ -13,18 +13,18 @@ import sys
 import time
 
 from forecaster import DEFAULT_MAX_BATCH
-from parity_check import max_relative_diff, synthetic_bars
+from parity_check import _positive_int, max_relative_diff, synthetic_bars
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Benchmark upstream Kronos sampling vs KV-cached fast_inference")
     parser.add_argument("--model", choices=["mini", "small", "base"], default="small")
-    parser.add_argument("--bars", type=int, default=400)
-    parser.add_argument("--horizon", type=int, default=15)
-    parser.add_argument("--paths", type=int, default=30)
+    parser.add_argument("--bars", type=_positive_int, default=400)
+    parser.add_argument("--horizon", type=_positive_int, default=15)
+    parser.add_argument("--paths", type=_positive_int, default=30)
     parser.add_argument("--seed", type=int, default=20261127)
-    parser.add_argument("--threads", type=int, default=int(os.environ.get("KRONOS_THREADS", "4")))
-    parser.add_argument("--max-batch", type=int, default=DEFAULT_MAX_BATCH)
+    parser.add_argument("--threads", type=_positive_int, default=int(os.environ.get("KRONOS_THREADS", "4")))
+    parser.add_argument("--max-batch", type=_positive_int, default=DEFAULT_MAX_BATCH)
     args = parser.parse_args()
 
     import numpy as np

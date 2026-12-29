@@ -605,6 +605,39 @@ def forecaster_tests(*, required: bool) -> None:
         str(result),
     )
 
+    # Non-positive sampled price must fail closed with RuntimeError (aligned with SDK positive price contract).
+    class BadPricePredictor:
+        def predict_batch(self, df_list, _x_list, y_list, pred_len, **_kwargs):
+            return [
+                pd.DataFrame(
+                    [{"open": 100.0, "high": 101.0, "low": 0.0, "close": 100.0, "volume": 1.0, "amount": 10.0} for _ in range(pred_len)],
+                    index=y_list[0],
+                )
+                for _ in df_list
+            ]
+
+    forecaster._predictors["mini"] = BadPricePredictor()
+    non_pos_rejected = False
+    try:
+        forecaster.forecast(req)
+    except RuntimeError:
+        non_pos_rejected = True
+    check("forecaster: non-positive sampled price raises RuntimeError", non_pos_rejected)
+
+
+def cli_helper_tests() -> None:
+    import math
+
+    from parity_check import _positive_int, max_relative_diff
+
+    check("parity_check: empty series returns inf (never vacuous 0.0)", math.isinf(max_relative_diff([], [])))
+    zero_rejected = False
+    try:
+        _positive_int("0")
+    except Exception:
+        zero_rejected = True
+    check("parity_check: _positive_int rejects 0", zero_rejected)
+
 
 def main() -> int:
     require_http = "--require-http" in sys.argv
@@ -612,6 +645,7 @@ def main() -> int:
     download_models_tests()
     validation_tests()
     gate_tests()
+    cli_helper_tests()
     http_tests(required=require_http)
     forecaster_tests(required=require_forecaster)
     if failures:

@@ -581,20 +581,42 @@ describe("deterministic seeding and replay store", () => {
     expect(new Set([seed, ...others.map(kronosForecastSeed)]).size).toBe(others.length + 1);
   });
 
-  it("replays cached forecasts without hitting the server when read=true", async () => {
-    const bars = makeBars(100);
-    const { rows, store } = memoryStore();
-    const first = seededFetch(bars);
-    await buildStored(first as never, { store, read: true, awaitPut: true }).client.forecast(req(bars, { seed: SEED }));
-    expect(first).toHaveBeenCalledTimes(1);
-    expect(rows.size).toBe(1);
-    const second = seededFetch(bars);
-    const replayed = await buildStored(second as never, { store, read: true, awaitPut: true }).client.forecast(
-      req(bars, { seed: SEED }),
-    );
-    expect(second).not.toHaveBeenCalled();
-    expect(replayed.terminalClose).toEqual([100, 101, 102, 103, 104]);
-  });
+    it("replays cached forecasts without hitting the server when read=true", async () => {
+      const bars = makeBars(100);
+      const { rows, store } = memoryStore();
+      const first = seededFetch(bars);
+      await buildStored(first as never, { store, read: true, awaitPut: true }).client.forecast(req(bars, { seed: SEED }));
+      expect(first).toHaveBeenCalledTimes(1);
+      expect(rows.size).toBe(1);
+      const second = seededFetch(bars);
+      const replayed = await buildStored(second as never, { store, read: true, awaitPut: true }).client.forecast(
+        req(bars, { seed: SEED }),
+      );
+      expect(second).not.toHaveBeenCalled();
+      expect(replayed.terminalClose).toEqual([100, 101, 102, 103, 104]);
+    });
+
+    it("snapshots bar objects immutably so caller mutation during async store.get cannot poison cache or HTTP body", async () => {
+      const bars = makeBars(100);
+      const originalClose = bars[10]!.close;
+      const originalKey = kronosForecastStoreKey(BASE_CONFIG, { symbol: "BTCUSDT", barMs: BAR_MS, horizon: 15, seed: SEED }, bars);
+      let storedKey: string | null = null;
+      const store: KronosForecastStore = {
+        get: async () => {
+          // Mutate caller's bar object while async store lookup is pending.
+          bars[10]!.close = originalClose + 999;
+          return null;
+        },
+        put: async (key) => {
+          storedKey = key;
+        },
+      };
+      const fetchImpl = seededFetch(bars.map((b) => ({ ...b })));
+      await buildStored(fetchImpl as never, { store, read: true, awaitPut: true }).client.forecast(req(bars, { seed: SEED }));
+      const sent = JSON.parse(String((fetchImpl.mock.calls[0]![1] as RequestInit).body));
+      expect(sent.bars[10][4]).toBe(originalClose);
+      expect(storedKey).toBe(originalKey);
+    });
 
   it("isolates live callers from store write errors, sync throws, hangs, and queue saturation", async () => {
     const bars = makeBars(100);

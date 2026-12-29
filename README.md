@@ -210,7 +210,7 @@ For durable backtest/live replay parity, apply [`sdk/typescript/sql/kronos_repla
 ### Request Rules (`POST /forecast`)
 - `bars`: oldest-first, strictly contiguous (`openMs[i] - openMs[i-1] === barMs`), length `64..context`, format `[openMs, open, high, low, close, volume, amount]`. Positive finite prices, `high >= low`, non-negative volume/amount, timestamps within `0..9_223_372_036_000` (including the projected horizon).
 - `horizon`: `1..120` · `paths`: `1..100` · `temperature`: `0.1..2.0` (default `1.0`) · `topP`: `0.1..1.0` (default `0.9`) · `topK`: `0..1000` (default `0`) · `seed`: optional integer `0..2^63-1` (`0..2^53-1` in JavaScript SDK) · `priority`: `"live"` (default) or `"background"`.
-- Path extremes include predicted closes (`minLow = min(low.min(), close.min())`, `maxHigh = max(high.max(), close.max())`) so `minLow <= terminalClose <= maxHigh` always holds.
+- Path extremes include predicted closes (`minLow = min(low.min(), close.min())`, `maxHigh = max(high.max(), close.max())`) so `0 < minLow <= terminalClose <= maxHigh` always holds (non-positive or non-finite sampled prices fail closed with HTTP `500 inference_failed`).
 - `quoteVolumeSum` is the raw unclipped horizon sum of the model's `amount` channel per path.
 
 ### Concurrency Priority Gate (`server/gate.py`)

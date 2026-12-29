@@ -137,9 +137,11 @@ class Forecaster:
                 # Predicted quote volume summed over the horizon; raw model output.
                 quote_volume_sum.append(float(df["amount"].to_numpy(dtype=float).sum()))
         elapsed_ms = int(round((time.perf_counter() - started) * 1000))
-        for series in (terminal, min_low, max_high, quote_volume_sum):
-            if not all(math.isfinite(v) for v in series):
-                raise RuntimeError("model produced non-finite values")
+        for series in (terminal, min_low, max_high):
+            if not all(math.isfinite(v) and v > 0 for v in series):
+                raise RuntimeError("model produced non-positive or non-finite price values")
+        if not all(math.isfinite(v) for v in quote_volume_sum):
+            raise RuntimeError("model produced non-finite volume values")
         return {
             "model": req.model,
             "horizon": req.horizon,

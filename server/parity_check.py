@@ -131,20 +131,27 @@ def http_forecast(url: str, token: str, payload: dict) -> dict:
         return json.loads(response.read())
 
 
+def _positive_int(raw: str) -> int:
+    value = int(raw)
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be >= 1")
+    return value
+
+
 def max_relative_diff(a: list[float], b: list[float]) -> float:
-    if len(a) != len(b):
+    if not a or len(a) != len(b):
         return math.inf
-    return max((abs(x - y) / max(abs(y), 1e-12) for x, y in zip(a, b, strict=True)), default=0.0)
+    return max(abs(x - y) / max(abs(y), 1e-12) for x, y in zip(a, b, strict=True))
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", choices=["mini", "small", "base"], default="mini")
-    parser.add_argument("--paths", type=int, default=10)
-    parser.add_argument("--horizon", type=int, default=15)
-    parser.add_argument("--bars", type=int, default=400)
+    parser.add_argument("--paths", type=_positive_int, default=10)
+    parser.add_argument("--horizon", type=_positive_int, default=15)
+    parser.add_argument("--bars", type=_positive_int, default=400)
     parser.add_argument("--seed", type=int, default=20261127)
-    parser.add_argument("--max-batch", type=int, default=int(os.environ.get("KRONOS_MAX_BATCH", str(DEFAULT_MAX_BATCH))))
+    parser.add_argument("--max-batch", type=_positive_int, default=int(os.environ.get("KRONOS_MAX_BATCH", str(DEFAULT_MAX_BATCH))))
     parser.add_argument("--url", help="compare a running service (HTTP) instead of the in-process path")
     args = parser.parse_args()
 
