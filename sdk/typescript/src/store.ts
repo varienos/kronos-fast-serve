@@ -21,15 +21,20 @@ export function createPostgresKronosForecastStore(
   db: PostgresQueryExecutor,
 ): KronosForecastStore & { purgeOlderThanDays(days: number): Promise<number> } {
   return {
-    /** Batch-delete cached forecasts older than ``days`` days (see ``sql/kronos_replay_forecasts.sql``). */
+    /**
+     * Batch-delete cached forecasts older than ``days`` days (see ``sql/kronos_replay_forecasts.sql``).
+     * Requires a positive integer (>= 1); rejects fractional/zero/negative values to prevent accidental full-table wipes.
+     */
     async purgeOlderThanDays(days) {
-      if (!Number.isFinite(days) || days <= 0) return 0;
+      if (!Number.isInteger(days) || days < 1) {
+        throw new RangeError("purgeOlderThanDays requires a positive integer >= 1");
+      }
       let deleted = 0;
       for (;;) {
         const result = await db.query(
           `delete from kronos_replay_forecasts where cache_key in (
              select cache_key from kronos_replay_forecasts where created_at < now() - make_interval(days => $1::integer) order by created_at limit ${PURGE_BATCH})`,
-          [Math.floor(days)],
+          [days],
         );
         deleted += result.rowCount ?? 0;
         if ((result.rowCount ?? 0) < PURGE_BATCH) return deleted;

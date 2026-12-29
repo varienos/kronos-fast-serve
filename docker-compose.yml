@@ -5,7 +5,6 @@ services:
       dockerfile: Dockerfile
       args:
         KRONOS_DOWNLOAD_MODELS: ${KRONOS_DOWNLOAD_MODELS:-mini,small,base}
-    init: true
     restart: unless-stopped
     ports:
       - "127.0.0.1:${KRONOS_PORT:-8090}:8000"

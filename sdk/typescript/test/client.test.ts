@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  KRONOS_MAX_OPEN_MS,
   KRONOS_STORE_MAX_PENDING_WRITES,
   KronosClient,
   KronosError,
@@ -10,7 +11,7 @@ import {
   type KronosRuntimeConfig,
 } from "../src/client.js";
 
-const TOKEN = "sentinel-kronos-token-7f3a91";
+const TOKEN = "sentinel_kronos_token_7f3a91";
 const BAR_MS = 60_000;
 
 const BASE_CONFIG: KronosRuntimeConfig = {
@@ -89,10 +90,15 @@ describe("KronosClient", () => {
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
-  it("rejects unknown models locally with invalid_request", async () => {
+  it("rejects unknown models and invalid sampling configs locally with invalid_request", async () => {
     const fetchImpl = vi.fn();
-    const { client } = build({ model: "large" as never }, fetchImpl as never);
-    await expect(client.forecast(req(makeBars(100)))).rejects.toMatchObject({ kind: "invalid_request" });
+    const bars = makeBars(100);
+    await expect(build({ model: "large" as never }, fetchImpl as never).client.forecast(req(bars))).rejects.toMatchObject({ kind: "invalid_request" });
+    await expect(build({ paths: 0 }, fetchImpl as never).client.forecast(req(bars))).rejects.toMatchObject({ kind: "invalid_request" });
+    await expect(build({ paths: 101 }, fetchImpl as never).client.forecast(req(bars))).rejects.toMatchObject({ kind: "invalid_request" });
+    await expect(build({ temperature: 0.05 }, fetchImpl as never).client.forecast(req(bars))).rejects.toMatchObject({ kind: "invalid_request" });
+    await expect(build({ topP: 1.5 }, fetchImpl as never).client.forecast(req(bars))).rejects.toMatchObject({ kind: "invalid_request" });
+    await expect(build({ topK: -1 }, fetchImpl as never).client.forecast(req(bars))).rejects.toMatchObject({ kind: "invalid_request" });
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
@@ -133,30 +139,59 @@ describe("KronosClient", () => {
     expect(sent.bars).toHaveLength(512);
   });
 
-  it("validates local input constraints before making HTTP calls", async () => {
+  it("validates local input constraints aligned with server/validation.py before making HTTP calls", async () => {
     const fetchImpl = vi.fn();
     const { client } = build({}, fetchImpl as never);
     await expect(client.forecast(req(makeBars(10)))).rejects.toMatchObject({ kind: "invalid_request" });
+    await expect(client.forecast(req(makeBars(100), { barMs: 500 }))).rejects.toMatchObject({ kind: "invalid_request" });
+    await expect(client.forecast(req(makeBars(100), { barMs: 86_400_001 }))).rejects.toMatchObject({ kind: "invalid_request" });
+    await expect(client.forecast(req(makeBars(100), { horizon: 0 }))).rejects.toMatchObject({ kind: "invalid_request" });
+
     const gap = makeBars(100);
     gap[50] = { ...gap[50]!, openMs: gap[50]!.openMs + BAR_MS };
     await expect(client.forecast(req(gap))).rejects.toMatchObject({ kind: "invalid_request" });
-    await expect(client.forecast(req(makeBars(100), { horizon: 0 }))).rejects.toMatchObject({ kind: "invalid_request" });
+
+    const badPrice = makeBars(100);
+    badPrice[5] = { ...badPrice[5]!, low: 0 };
+    await expect(client.forecast(req(badPrice))).rejects.toMatchObject({ kind: "invalid_request" });
+
+    const inverted = makeBars(100);
+    inverted[5] = { ...inverted[5]!, high: 98, low: 102 };
+    await expect(client.forecast(req(inverted))).rejects.toMatchObject({ kind: "invalid_request" });
+
+    const negVol = makeBars(100);
+    negVol[5] = { ...negVol[5]!, volume: -1 };
+    await expect(client.forecast(req(negVol))).rejects.toMatchObject({ kind: "invalid_request" });
+
+    const past2262 = makeBars(100, KRONOS_MAX_OPEN_MS - 100 * BAR_MS);
+    await expect(client.forecast(req(past2262, { horizon: 15 }))).rejects.toMatchObject({ kind: "invalid_request" });
+
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
   it.each([
     [401, "unauthorized"],
+    [413, "invalid_request"],
     [422, "invalid_request"],
     [429, "busy"],
     [500, "remote"],
   ])("maps HTTP %i to %s without leaking credentials", async (status, kind) => {
-    const fetchImpl = vi.fn(async () => json({ code: "some_code", detail: TOKEN }, status));
+    const fetchImpl = vi.fn(async () => json({ code: "body_too_large", detail: TOKEN }, status));
     const { client } = build({}, fetchImpl as never);
     const error = await client.forecast(req(makeBars(100))).catch((e) => e);
     expect(error).toBeInstanceOf(KronosError);
     expect(error.kind).toBe(kind);
     expect(error.status).toBe(status);
     expect(error.message).not.toContain(TOKEN);
+  });
+
+  it("refuses to echo an alphanumeric bearer token even if a hostile server embeds it in error.code", async () => {
+    const fetchImpl = vi.fn(async () => json({ code: TOKEN }, 422));
+    const { client } = build({}, fetchImpl as never);
+    const error = await client.forecast(req(makeBars(100))).catch((e) => e);
+    expect(error).toMatchObject({ kind: "invalid_request", status: 422 });
+    expect(error.message).not.toContain(TOKEN);
+    expect(JSON.stringify(client.getLastError())).not.toContain(TOKEN);
   });
 
   it("aborts with timeout when request exceeds timeoutMs", async () => {
@@ -238,8 +273,9 @@ describe("KronosClient", () => {
   });
 
   describe("caching and in-flight coalescing", () => {
-    it("serves identical requests from TTL cache and refreshes on expiry or new bars", async () => {
+    it("serves identical requests from TTL cache and refreshes on expiry or revised OHLCV at the same timestamp", async () => {
       const bars = makeBars(100);
+      const revised = bars.map((bar, index) => (index === 10 ? { ...bar, close: bar.close + 0.5 } : bar));
       const next = makeBars(101);
       let clock = 1_000_000;
       const fetchImpl = vi.fn(async (_url: string, init: RequestInit) => {
@@ -253,11 +289,37 @@ describe("KronosClient", () => {
       await client.forecast(req(bars));
       await client.forecast(req(bars));
       expect(fetchImpl).toHaveBeenCalledTimes(1);
-      await client.forecast(req(next));
+      // Same timestamps, revised OHLCV -> cache miss!
+      await client.forecast(req(revised));
       expect(fetchImpl).toHaveBeenCalledTimes(2);
+      await client.forecast(req(next));
+      expect(fetchImpl).toHaveBeenCalledTimes(3);
       clock += 31_000;
       await client.forecast(req(bars));
-      expect(fetchImpl).toHaveBeenCalledTimes(3);
+      expect(fetchImpl).toHaveBeenCalledTimes(4);
+    });
+
+    it("does not coalesce concurrent requests that share timestamps but differ in OHLCV content", async () => {
+      const bars = makeBars(100);
+      const revised = bars.map((bar, index) => (index === 12 ? { ...bar, close: bar.close + 0.25 } : bar));
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const fetchImpl = vi.fn(async (_url: string, init: RequestInit) => {
+        await gate;
+        const sent = JSON.parse(init.body as string);
+        const lastBar = sent.bars[sent.bars.length - 1];
+        return json(
+          okBody([{ openMs: lastBar[0], open: lastBar[1], high: lastBar[2], low: lastBar[3], close: lastBar[4], volume: 1, quoteVolume: 1 }]),
+        );
+      });
+      const { client } = build({ cacheTtlSeconds: 0 }, fetchImpl as never);
+      const a = client.forecast(req(bars));
+      const b = client.forecast(req(revised));
+      release();
+      await Promise.all([a, b]);
+      expect(fetchImpl).toHaveBeenCalledTimes(2);
     });
 
     it("disables in-memory cache when cacheTtlSeconds=0", async () => {
@@ -538,7 +600,6 @@ describe("deterministic seeding and replay store", () => {
     const bars = makeBars(100);
     const baseline = await build({ cacheTtlSeconds: 0 }, seededFetch(bars) as never).client.forecast(req(bars, { seed: SEED }));
 
-    // Async rejection
     const failingStore: KronosForecastStore = {
       get: async () => null,
       put: async () => {
@@ -550,14 +611,12 @@ describe("deterministic seeding and replay store", () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(w1).toHaveBeenCalledWith(expect.objectContaining({ kind: "store_write" }), expect.any(String));
 
-    // Hung write never blocks live caller
     const hungStore: KronosForecastStore = { get: async () => null, put: () => new Promise<void>(() => undefined) };
     const { client: c2 } = buildStored(seededFetch(bars) as never, { store: hungStore });
     const started = Date.now();
     await expect(c2.forecast(req(bars, { seed: SEED }))).resolves.toEqual(baseline);
     expect(Date.now() - started).toBeLessThan(1_000);
 
-    // Queue saturation caps pending writes & rate-limits warnings
     const put = vi.spyOn(hungStore, "put");
     const warn = vi.fn();
     const total = KRONOS_STORE_MAX_PENDING_WRITES + 3;

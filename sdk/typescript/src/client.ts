@@ -4,9 +4,9 @@
  * Features:
  * - Dynamic per-call config resolution (supports live config reloads without restart)
  * - Strict credential hygiene (service URL and bearer token never appear in errors or logs)
- * - Asymmetric in-flight coalescing (live never joins background; background may join live)
- * - Deterministic 48-bit SHA-256 seeding and content-addressed forecast replay caching
- * - Fail-closed response shape and path-extreme consistency validation
+ * - Content-addressed TTL caching and asymmetric in-flight coalescing (live never joins background)
+ * - Deterministic 48-bit SHA-256 seeding and persistent forecast replay caching
+ * - Client-side pre-validation aligned with server/validation.py and fail-closed response checks
  */
 import { createHash } from "node:crypto";
 import type { KronosForecast, KronosModel } from "./forecast.js";
@@ -22,7 +22,7 @@ export interface KronosRuntimeConfig {
   lookbackBars: number;
   temperature: number;
   topP: number;
-  /** ``0`` disables top-k filtering. */
+  /** ``0`` disables top-k filtering (0..1000). */
   topK: number;
   /** End-to-end request timeout in milliseconds (covers response body reading too). */
   timeoutMs: number;
@@ -125,6 +125,10 @@ export interface KronosClientOptions {
 /** Maximum concurrent detached store writes before excess writes are dropped with rate-limited warnings. */
 export const KRONOS_STORE_MAX_PENDING_WRITES = 32;
 export const KRONOS_SEED_MAX = Number.MAX_SAFE_INTEGER;
+export const KRONOS_BAR_MS_MIN = 1_000;
+export const KRONOS_BAR_MS_MAX = 86_400_000;
+/** Strictly below pandas nanosecond Timestamp.max (~9_223_372_036_854 ms, year 2262). */
+export const KRONOS_MAX_OPEN_MS = 9_223_372_036_000;
 
 /** Content-addressed SHA-256 cache key covering symbol, bar contents, model settings, horizon, and seed. */
 export function kronosForecastStoreKey(
@@ -207,6 +211,27 @@ export function kronosEffectiveLookback(config: Pick<KronosRuntimeConfig, "model
 const HEALTH_TIMEOUT_MS = 5_000;
 const CACHE_MAX_ENTRIES = 64;
 
+const KNOWN_SERVER_ERROR_LABELS: Readonly<Record<string, string>> = {
+  unauthorized: "unauthorized",
+  body_too_large: "body_too_large",
+  invalid_json: "invalid_json",
+  invalid_body: "invalid_body",
+  unknown_field: "unknown_field",
+  invalid_model: "invalid_model",
+  model_not_available: "model_not_available",
+  missing_field: "missing_field",
+  invalid_field: "invalid_field",
+  out_of_range: "out_of_range",
+  invalid_priority: "invalid_priority",
+  invalid_bars: "invalid_bars",
+  invalid_bars_length: "invalid_bars_length",
+  invalid_bar_row: "invalid_bar_row",
+  invalid_bar_value: "invalid_bar_value",
+  bars_not_contiguous: "bars_not_contiguous",
+  busy: "busy",
+  inference_failed: "inference_failed",
+};
+
 const isPositiveFinite = (value: unknown): value is number =>
   typeof value === "number" && Number.isFinite(value) && value > 0;
 
@@ -258,24 +283,13 @@ export class KronosClient {
     } catch (error) {
       throw error instanceof KronosError ? this.fail(error.kind, error.message) : error;
     }
+    this.validateSamplingConfig(config);
     if (request.seed !== undefined && !(Number.isInteger(request.seed) && request.seed >= 0 && request.seed <= KRONOS_SEED_MAX)) {
       throw this.fail("invalid_request", "seed must be an integer within 0..2^53-1");
     }
     const bars = this.prepareBars(request, lookback);
-    const last = bars[bars.length - 1]!;
-    const key = [
-      config.model,
-      config.paths,
-      lookback,
-      config.temperature,
-      config.topP,
-      config.topK,
-      request.symbol,
-      request.barMs,
-      last.openMs,
-      request.horizon,
-      request.seed ?? "none",
-    ].join("|");
+    // Content-addressed key covers bar OHLCV contents so revised bars at the same timestamp never return stale forecasts.
+    const key = kronosForecastStoreKey(config, request, bars);
 
     const nowMs = this.now();
     if (config.cacheTtlSeconds > 0) {
@@ -291,11 +305,11 @@ export class KronosClient {
     const ownKey = `${key}|${priority}`;
     let shared = this.inFlight.get(liveKey) ?? this.inFlight.get(ownKey);
     if (!shared) {
-      shared = this.stored(config, request, bars)
+      shared = this.stored(key, config, request, bars)
         .then(async (hit) => {
           if (hit) return hit;
           const value = await this.call(endpoint, config, request, bars);
-          await this.persist(config, request, bars, value);
+          await this.persist(key, request, value);
           return value;
         })
         .then((value) => {
@@ -311,6 +325,7 @@ export class KronosClient {
   }
 
   private async stored(
+    storeKey: string,
     config: KronosRuntimeConfig,
     request: KronosForecastRequest,
     bars: KronosBar[],
@@ -318,7 +333,7 @@ export class KronosClient {
     const options = this.options.forecastStore;
     if (!options?.read || request.seed === undefined) return null;
     try {
-      const hit = await options.store.get(kronosForecastStoreKey(config, request, bars));
+      const hit = await options.store.get(storeKey);
       if (!hit) return null;
       return this.validate({ ...hit }, config, request, bars);
     } catch (error) {
@@ -330,12 +345,7 @@ export class KronosClient {
     }
   }
 
-  private async persist(
-    config: KronosRuntimeConfig,
-    request: KronosForecastRequest,
-    bars: KronosBar[],
-    value: KronosForecast,
-  ): Promise<void> {
+  private async persist(storeKey: string, request: KronosForecastRequest, value: KronosForecast): Promise<void> {
     const options = this.options.forecastStore;
     if (!options || request.seed === undefined) return;
     if (!options.awaitPut && this.pendingWrites >= KRONOS_STORE_MAX_PENDING_WRITES) {
@@ -354,7 +364,7 @@ export class KronosClient {
     let write: Promise<void>;
     try {
       write = Promise.resolve(
-        options.store.put(kronosForecastStoreKey(config, request, bars), value, {
+        options.store.put(storeKey, value, {
           symbol: request.symbol,
           barMs: request.barMs,
           seed: request.seed!,
@@ -415,9 +425,26 @@ export class KronosClient {
     return { baseUrl, token };
   }
 
+  private validateSamplingConfig(config: KronosRuntimeConfig): void {
+    if (!Number.isInteger(config.paths) || config.paths < 1 || config.paths > 100) {
+      throw this.fail("invalid_request", "paths must be an integer within 1..100");
+    }
+    if (!isFiniteNumber(config.temperature) || config.temperature < 0.1 || config.temperature > 2.0) {
+      throw this.fail("invalid_request", "temperature must be within 0.1..2.0");
+    }
+    if (!isFiniteNumber(config.topP) || config.topP < 0.1 || config.topP > 1.0) {
+      throw this.fail("invalid_request", "topP must be within 0.1..1.0");
+    }
+    if (!Number.isInteger(config.topK) || config.topK < 0 || config.topK > 1000) {
+      throw this.fail("invalid_request", "topK must be an integer within 0..1000");
+    }
+  }
+
   private prepareBars(request: KronosForecastRequest, lookback: number): KronosBar[] {
     const { barMs, horizon } = request;
-    if (!Number.isInteger(barMs) || barMs <= 0) throw this.fail("invalid_request", "barMs must be a positive integer");
+    if (!Number.isInteger(barMs) || barMs < KRONOS_BAR_MS_MIN || barMs > KRONOS_BAR_MS_MAX) {
+      throw this.fail("invalid_request", `barMs must be an integer within ${KRONOS_BAR_MS_MIN}..${KRONOS_BAR_MS_MAX}`);
+    }
     if (!Number.isInteger(horizon) || horizon < 1 || horizon > 120) {
       throw this.fail("invalid_request", "horizon must be within 1..120");
     }
@@ -426,14 +453,26 @@ export class KronosClient {
       throw this.fail("invalid_request", `at least ${KRONOS_MIN_BARS} bars are required`);
     }
     bars.forEach((bar, index) => {
-      const values = [bar.open, bar.high, bar.low, bar.close, bar.volume, bar.quoteVolume];
-      if (!Number.isFinite(bar.openMs) || !values.every((value) => Number.isFinite(value))) {
-        throw this.fail("invalid_request", "bars must contain finite numbers");
+      if (!Number.isInteger(bar.openMs) || bar.openMs < 0 || bar.openMs > KRONOS_MAX_OPEN_MS) {
+        throw this.fail("invalid_request", "openMs must be an integer within supported timestamp bounds");
+      }
+      if (!isPositiveFinite(bar.open) || !isPositiveFinite(bar.high) || !isPositiveFinite(bar.low) || !isPositiveFinite(bar.close)) {
+        throw this.fail("invalid_request", "bar prices must be positive finite numbers");
+      }
+      if (bar.high < bar.low) {
+        throw this.fail("invalid_request", "bar high must be >= low");
+      }
+      if (!isFiniteNumber(bar.volume) || bar.volume < 0 || !isFiniteNumber(bar.quoteVolume) || bar.quoteVolume < 0) {
+        throw this.fail("invalid_request", "bar volumes must be non-negative finite numbers");
       }
       if (index > 0 && bar.openMs - bars[index - 1]!.openMs !== barMs) {
         throw this.fail("invalid_request", "bars must be contiguous");
       }
     });
+    const last = bars[bars.length - 1]!;
+    if (last.openMs + barMs * horizon > KRONOS_MAX_OPEN_MS) {
+      throw this.fail("invalid_request", "forecast horizon timestamps exceed supported timestamp bounds");
+    }
     return bars;
   }
 
@@ -480,7 +519,7 @@ export class KronosClient {
         throw controller.signal.aborted ? timedOut() : this.fail("remote", "Kronos service is unreachable");
       }
 
-      if (!response.ok) throw await Promise.race([this.httpError(response), aborted]);
+      if (!response.ok) throw await Promise.race([this.httpError(response, endpoint.token), aborted]);
 
       let payload: unknown;
       try {
@@ -495,7 +534,7 @@ export class KronosClient {
     }
   }
 
-  private async httpError(response: Response): Promise<KronosError> {
+  private async httpError(response: Response, token: string): Promise<KronosError> {
     const status = response.status;
     let code: string | null = null;
     try {
@@ -507,13 +546,17 @@ export class KronosClient {
           : typeof parsed.detail?.code === "string"
             ? parsed.detail.code
             : null;
-      if (candidate && /^[a-z0-9_]{1,64}$/i.test(candidate)) code = candidate;
+      if (candidate && /^[a-z0-9_]{1,64}$/i.test(candidate) && candidate !== token && !candidate.includes(token)) {
+        code = KNOWN_SERVER_ERROR_LABELS[candidate] ?? candidate;
+      }
     } catch {
       // Non-JSON or empty body: fall back to status code only.
     }
     const suffix = code ? ` (${code})` : "";
     if (status === 401) return this.fail("unauthorized", "Kronos service rejected the credentials", status);
-    if (status === 422) return this.fail("invalid_request", `Kronos service rejected the request${suffix}`, status);
+    if (status === 413 || status === 422) {
+      return this.fail("invalid_request", `Kronos service rejected the request${suffix}`, status);
+    }
     if (status === 429) return this.fail("busy", "Kronos service is busy", status);
     return this.fail("remote", `Kronos service failed with HTTP ${status}${suffix}`, status);
   }

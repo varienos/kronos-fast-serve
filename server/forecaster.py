@@ -9,8 +9,10 @@ from __future__ import annotations
 import math
 import threading
 import time
+from collections.abc import Sequence
 from typing import Any
 
+from download_models import load_available_models, resolve_models
 from validation import MODELS, ForecastRequest
 
 # Memory bound per ``predict_batch`` call; paths above it are sampled in chunks.
@@ -20,9 +22,25 @@ COLUMNS = ["open", "high", "low", "close", "volume", "amount"]
 
 
 class Forecaster:
-    def __init__(self, threads: int = 4, max_batch: int = DEFAULT_MAX_BATCH) -> None:
+    def __init__(
+        self,
+        threads: int = 4,
+        max_batch: int = DEFAULT_MAX_BATCH,
+        available_models: Sequence[str] | None = None,
+    ) -> None:
+        if isinstance(threads, bool) or not isinstance(threads, int) or threads < 1:
+            raise ValueError("threads must be an integer >= 1")
+        if isinstance(max_batch, bool) or not isinstance(max_batch, int) or max_batch < 1:
+            raise ValueError("max_batch must be an integer >= 1")
+        if available_models is None:
+            resolved = load_available_models()
+        else:
+            if not available_models:
+                raise ValueError("available_models must not be empty")
+            resolved = resolve_models(",".join(available_models))
         self.threads = threads
         self.max_batch = max_batch
+        self._available = list(resolved)
         self._predictors: dict[str, Any] = {}
         self._load_lock = threading.Lock()
         self._configured = False
@@ -33,11 +51,11 @@ class Forecaster:
 
     @property
     def available(self) -> list[str]:
-        return list(MODELS)
+        return list(self._available)
 
     @property
     def loaded(self) -> list[str]:
-        return [name for name in MODELS if name in self._predictors]
+        return [name for name in self._available if name in self._predictors]
 
     def _configure_torch(self) -> None:
         if self._configured:
@@ -48,6 +66,8 @@ class Forecaster:
         self._configured = True
 
     def predictor(self, name: str) -> Any:
+        if name not in self._available:
+            raise ValueError(f"model '{name}' is not available in this server instance")
         with self._load_lock:
             cached = self._predictors.get(name)
             if cached is not None:

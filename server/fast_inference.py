@@ -172,7 +172,7 @@ def cached_auto_regressive_inference(
                 break
             token = model.embedding([sample_pre, sample_post]) + model.time_emb(stamps[:, position : position + 1])
             token = model.token_drop(token)
-            for layer, key_buffer, value_buffer in zip(model.transformer, key_buffers, value_buffers):
+            for layer, key_buffer, value_buffer in zip(model.transformer, key_buffers, value_buffers, strict=True):
                 token = _layer_step(layer, token, key_buffer, value_buffer, position)
             context[:, position : position + 1] = model.norm(token)
             s1_logits = model.head(context[:, position : position + 1])[:, -1, :]

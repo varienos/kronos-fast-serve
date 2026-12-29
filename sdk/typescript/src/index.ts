@@ -9,6 +9,9 @@ export {
 } from "./forecast.js";
 
 export {
+  KRONOS_BAR_MS_MAX,
+  KRONOS_BAR_MS_MIN,
+  KRONOS_MAX_OPEN_MS,
   KRONOS_MIN_BARS,
   KRONOS_MODEL_CONTEXT,
   KRONOS_SEED_MAX,

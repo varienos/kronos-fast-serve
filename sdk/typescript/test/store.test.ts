@@ -52,7 +52,15 @@ describe("forecast stores", () => {
     expect(await store.get("a".repeat(64))).toEqual(SAMPLE);
     await store.put("a".repeat(64), SAMPLE, { symbol: "BTCUSDT", barMs: 60_000, seed: 7 });
     expect(await store.purgeOlderThanDays(30)).toBe(5_012);
-    expect(await store.purgeOlderThanDays(0)).toBe(0);
     expect(query).toHaveBeenCalledTimes(4);
+  });
+
+  it("postgres purgeOlderThanDays rejects fractional, zero, negative, and non-finite inputs without running SQL", async () => {
+    const query = vi.fn();
+    const store = createPostgresKronosForecastStore({ query });
+    for (const invalid of [0.5, 1.5, 0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      await expect(store.purgeOlderThanDays(invalid)).rejects.toThrow(RangeError);
+    }
+    expect(query).not.toHaveBeenCalled();
   });
 });
