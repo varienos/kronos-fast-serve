@@ -1,0 +1,24 @@
+services:
+  kronos:
+    build:
+      context: ./server
+      dockerfile: Dockerfile
+      args:
+        KRONOS_DOWNLOAD_MODELS: ${KRONOS_DOWNLOAD_MODELS:-mini,small,base}
+    init: true
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${KRONOS_PORT:-8090}:8000"
+    environment:
+      KRONOS_SERVICE_TOKEN: ${KRONOS_SERVICE_TOKEN:?Set KRONOS_SERVICE_TOKEN in .env}
+      KRONOS_THREADS: ${KRONOS_THREADS:-4}
+      KRONOS_MAX_QUEUE: ${KRONOS_MAX_QUEUE:-4}
+      KRONOS_MAX_BATCH: ${KRONOS_MAX_BATCH:-32}
+      KRONOS_PRELOAD: ${KRONOS_PRELOAD:-}
+      HF_HUB_OFFLINE: "1"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4).status == 200 else 1)"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 30s

@@ -1,0 +1,442 @@
+"""Contract tests for kronos-fast-serve — no network, no weights, no torch required.
+
+    python3 server/test_main.py
+
+The validation + gate + download_models layers need only the stdlib. The HTTP
+layer (401/422/429, body limit, response shape) runs when ``fastapi`` and
+``httpx`` are importable and is reported as [SKIP] otherwise. A fake forecaster
+is injected, so no weights load.
+
+Exit code 0 = all pass, 1 = a failure.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import threading
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+SENTINEL_TOKEN = "sentinel-token-DO-NOT-LEAK-0123456789"
+os.environ["KRONOS_SERVICE_TOKEN"] = SENTINEL_TOKEN
+
+from download_models import resolve_models  # noqa: E402
+from gate import Busy, InferenceGate  # noqa: E402
+from validation import MAX_BODY_BYTES, ValidationError, validate_forecast  # noqa: E402
+
+failures = 0
+
+
+def check(name: str, ok: bool, detail: str = "") -> None:
+    global failures
+    print(f"[{'PASS' if ok else 'FAIL'}] {name}" + (f" — {detail}" if detail and not ok else ""))
+    if not ok:
+        failures += 1
+
+
+def make_bars(count: int = 80, bar_ms: int = 60_000, start: int = 1_764_000_000_000) -> list[list[float]]:
+    rows = []
+    price = 100.0
+    for i in range(count):
+        close = price + (1 if i % 2 else -1) * 0.2
+        rows.append([start + i * bar_ms, price, max(price, close) + 0.1, min(price, close) - 0.1, close, 5.0, 5.0 * close])
+        price = close
+    return rows
+
+
+def make_payload(**overrides) -> dict:
+    payload = {
+        "model": "mini",
+        "barMs": 60_000,
+        "bars": make_bars(),
+        "horizon": 15,
+        "paths": 10,
+        "temperature": 1.0,
+        "topP": 0.9,
+        "topK": 0,
+        "seed": 7,
+        "priority": "live",
+    }
+    payload.update(overrides)
+    return payload
+
+
+def rejects(payload, code: str) -> tuple[bool, str]:
+    try:
+        validate_forecast(payload)
+    except ValidationError as exc:
+        return exc.code == code, f"got {exc.code}"
+    return False, "accepted"
+
+
+def download_models_tests() -> None:
+    check("download_models: empty/None defaults to all models", resolve_models(None) == ["mini", "small", "base"] and resolve_models("  ") == ["mini", "small", "base"])
+    check("download_models: subset & deduplication", resolve_models("mini, small, mini") == ["mini", "small"])
+    bad_rejected = False
+    try:
+        resolve_models("mini,large")
+    except ValueError:
+        bad_rejected = True
+    check("download_models: unknown model raises ValueError", bad_rejected)
+
+
+def validation_tests() -> None:
+    req = validate_forecast(make_payload())
+    check("validation: valid request parses", req.model == "mini" and req.paths == 10 and len(req.bars) == 80)
+    check("validation: defaults (temperature/topP/topK/priority)", validate_forecast({**make_payload()}).priority == "live")
+    minimal = make_payload()
+    for key in ("temperature", "topP", "topK", "seed", "priority"):
+        minimal.pop(key)
+    parsed = validate_forecast(minimal)
+    check("validation: optional fields default", (parsed.temperature, parsed.top_p, parsed.top_k, parsed.seed, parsed.priority) == (1.0, 0.9, 0, None, "live"))
+
+    gap = make_bars()
+    gap[40][0] += 60_000  # skip a bar
+    check("validation: gap in bars -> bars_not_contiguous", *rejects(make_payload(bars=gap), "bars_not_contiguous"))
+    dup = make_bars()
+    dup[10][0] = dup[9][0]
+    check("validation: duplicate/non-ascending openMs rejected", *rejects(make_payload(bars=dup), "bars_not_contiguous"))
+    nan_bars = make_bars()
+    nan_bars[5][4] = float("nan")
+    check("validation: NaN rejected", *rejects(make_payload(bars=nan_bars), "invalid_bar_value"))
+    inf_bars = make_bars()
+    inf_bars[5][2] = float("inf")
+    check("validation: infinity rejected", *rejects(make_payload(bars=inf_bars), "invalid_bar_value"))
+    neg = make_bars()
+    neg[3][3] = -1.0
+    check("validation: non-positive price rejected", *rejects(make_payload(bars=neg), "invalid_bar_value"))
+    check("validation: bool cell rejected", *rejects(make_payload(bars=[[True] * 7] * 70), "invalid_bar_value"))
+    check("validation: short row rejected", *rejects(make_payload(bars=[[1, 2, 3]] * 70), "invalid_bar_row"))
+    check("validation: too few bars", *rejects(make_payload(bars=make_bars(63)), "invalid_bars_length"))
+    check("validation: small context cap 512", *rejects(make_payload(model="small", bars=make_bars(513)), "invalid_bars_length"))
+    check("validation: mini accepts up to 2048", validate_forecast(make_payload(bars=make_bars(2048))) is not None)
+    check("validation: mini rejects 2049", *rejects(make_payload(bars=make_bars(2049)), "invalid_bars_length"))
+    check("validation: unknown model", *rejects(make_payload(model="large"), "invalid_model"))
+    check("validation: horizon 0", *rejects(make_payload(horizon=0), "out_of_range"))
+    check("validation: horizon 121", *rejects(make_payload(horizon=121), "out_of_range"))
+    check("validation: paths 0", *rejects(make_payload(paths=0), "out_of_range"))
+    check("validation: paths 101", *rejects(make_payload(paths=101), "out_of_range"))
+    check("validation: topK -1", *rejects(make_payload(topK=-1), "out_of_range"))
+    check("validation: topK 1001", *rejects(make_payload(topK=1001), "out_of_range"))
+    check("validation: topK float", *rejects(make_payload(topK=1.5), "invalid_field"))
+    check("validation: temperature 0.05", *rejects(make_payload(temperature=0.05), "out_of_range"))
+    check("validation: temperature 2.5", *rejects(make_payload(temperature=2.5), "out_of_range"))
+    check("validation: topP 0", *rejects(make_payload(topP=0), "out_of_range"))
+    check("validation: topP NaN", *rejects(make_payload(topP=float("nan")), "invalid_field"))
+    check("validation: barMs too small", *rejects(make_payload(barMs=10), "out_of_range"))
+    check("validation: priority enum", *rejects(make_payload(priority="urgent"), "invalid_priority"))
+    check("validation: unknown field", *rejects(make_payload(clip=9), "unknown_field"))
+    check("validation: body not an object", *rejects([1, 2], "invalid_body"))
+    check("validation: negative seed", *rejects(make_payload(seed=-1), "out_of_range"))
+
+
+def gate_tests() -> None:
+    gate = InferenceGate(max_queue=2)
+    release = threading.Event()
+    started = threading.Event()
+    results: list[str] = []
+
+    def hold() -> None:
+        with gate.slot("live"):
+            started.set()
+            release.wait(5)
+            results.append("holder")
+
+    def waiter(tag: str) -> None:
+        try:
+            with gate.slot("live"):
+                results.append(tag)
+        except Busy:
+            results.append(tag + ":busy")
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    started.wait(2)
+    waiters = []
+    for tag in ("w1", "w2"):
+        t = threading.Thread(target=waiter, args=(tag,))
+        t.start()
+        waiters.append(t)
+        for _ in range(100):
+            if gate.waiting == len(waiters):
+                break
+            time.sleep(0.01)
+    check("gate: two waiters queued", gate.waiting == 2 and gate.running)
+    busy = False
+    try:
+        with gate.slot("live"):
+            pass
+    except Busy:
+        busy = True
+    check("gate: queue full -> Busy for live", busy)
+    busy_bg = False
+    try:
+        with gate.slot("background"):
+            pass
+    except Busy:
+        busy_bg = True
+    check("gate: background rejected while busy+queued", busy_bg)
+    release.set()
+    holder.join(5)
+    for t in waiters:
+        t.join(5)
+    check("gate: FIFO order", results == ["holder", "w1", "w2"], str(results))
+
+    idle = InferenceGate(max_queue=0)
+    with idle.slot("background"):
+        pass
+    check("gate: background runs on idle gate", not idle.running)
+    held = threading.Event()
+    free = threading.Event()
+
+    def occupy() -> None:
+        with idle.slot("live"):
+            held.set()
+            free.wait(5)
+
+    t = threading.Thread(target=occupy)
+    t.start()
+    held.wait(2)
+    bg_busy = False
+    try:
+        with idle.slot("background"):
+            pass
+    except Busy:
+        bg_busy = True
+    live_busy = False
+    try:
+        with idle.slot("live"):
+            pass
+    except Busy:
+        live_busy = True
+    check("gate: background rejected immediately when occupied", bg_busy)
+    check("gate: max_queue=0 rejects live while occupied", live_busy)
+    free.set()
+    t.join(5)
+
+
+class FakeForecaster:
+    device = "cpu"
+    available = ["mini", "small", "base"]
+    loaded: list[str] = []
+
+    def __init__(self) -> None:
+        self.block = threading.Event()
+        self.block.set()
+        self.entered = threading.Semaphore(0)
+        self.calls = 0
+
+    def forecast(self, req) -> dict:
+        self.calls += 1
+        self.entered.release()
+        self.block.wait(10)
+        return {
+            "model": req.model,
+            "horizon": req.horizon,
+            "paths": req.paths,
+            "lastBarOpenMs": int(req.bars[-1][0]),
+            "lastClose": req.bars[-1][4],
+            "terminalClose": [100.0] * req.paths,
+            "minLow": [99.0] * req.paths,
+            "maxHigh": [101.0] * req.paths,
+            "quoteVolumeSum": [1_000.0] * req.paths,
+            "elapsedMs": 1,
+        }
+
+
+def http_tests() -> None:
+    try:
+        from fastapi.testclient import TestClient
+    except Exception as exc:  # fastapi / httpx not installed
+        print(f"[SKIP] http tests — {type(exc).__name__}: fastapi/httpx not installed")
+        return
+    import main as service
+
+    fake = FakeForecaster()
+    app = service.create_app(token=SENTINEL_TOKEN, forecaster=fake, max_queue=1)
+    client = TestClient(app)
+    auth = {"Authorization": f"Bearer {SENTINEL_TOKEN}"}
+
+    health = client.get("/health")
+    body = health.json()
+    check("http: /health 200 without auth", health.status_code == 200 and body["status"] == "ok" and body["available"] == ["mini", "small", "base"])
+
+    no_auth = client.post("/forecast", json=make_payload())
+    check("http: missing token -> 401", no_auth.status_code == 401)
+    wrong = client.post("/forecast", json=make_payload(), headers={"Authorization": "Bearer nope"})
+    check("http: wrong token -> 401", wrong.status_code == 401)
+    check("http: 401 body does not leak token", SENTINEL_TOKEN not in no_auth.text and SENTINEL_TOKEN not in wrong.text)
+
+    ok = client.post("/forecast", json=make_payload(), headers=auth)
+    shape = ok.json()
+    check(
+        "http: valid request -> 200 with documented shape",
+        ok.status_code == 200
+        and set(shape) == {"model", "horizon", "paths", "lastBarOpenMs", "lastClose", "terminalClose", "minLow", "maxHigh", "quoteVolumeSum", "elapsedMs"}
+        and len(shape["terminalClose"]) == shape["paths"] == 10,
+        str(shape),
+    )
+
+    cases = {
+        "gap": make_payload(bars=[*make_bars()[:40], *[[r[0] + 60_000, *r[1:]] for r in make_bars()[40:]]]),
+        "horizon": make_payload(horizon=500),
+        "paths": make_payload(paths=0),
+        "topK": make_payload(topK=5000),
+    }
+    for name, payload in cases.items():
+        r = client.post("/forecast", json=payload, headers=auth)
+        check(f"http: 422 for {name}", r.status_code == 422 and "code" in r.json() and SENTINEL_TOKEN not in r.text, f"{r.status_code} {r.text[:120]}")
+
+    raw_nan = json.dumps(make_payload()).replace('"temperature": 1.0', '"temperature": NaN')
+    r = client.post("/forecast", content=raw_nan, headers={**auth, "Content-Type": "application/json"})
+    check("http: raw NaN literal -> 422", r.status_code == 422, f"{r.status_code} {r.text[:120]}")
+    r = client.post("/forecast", content=b"{not json", headers={**auth, "Content-Type": "application/json"})
+    check("http: malformed JSON -> 422", r.status_code == 422)
+
+    big = b'{"x":"' + b"a" * (MAX_BODY_BYTES + 10) + b'"}'
+    r = client.post("/forecast", content=big, headers={**auth, "Content-Type": "application/json"})
+    check("http: body over 2 MB -> 422 body_too_large", r.status_code == 422 and r.json().get("code") == "body_too_large", f"{r.status_code}")
+
+    # Queue full + background priority (max_queue=1).
+    fake.block.clear()
+    out: list[tuple[str, int]] = []
+
+    def call(tag: str, priority: str) -> None:
+        c = TestClient(app)
+        resp = c.post("/forecast", json=make_payload(priority=priority), headers=auth)
+        out.append((tag, resp.status_code))
+
+    threads = []
+    t_run = threading.Thread(target=call, args=("running", "live"))
+    t_run.start()
+    threads.append(t_run)
+    fake.entered.acquire(timeout=5)
+    for _ in range(200):
+        if app.state.gate.running:
+            break
+        time.sleep(0.01)
+    t_wait = threading.Thread(target=call, args=("queued", "live"))
+    t_wait.start()
+    threads.append(t_wait)
+    for _ in range(300):
+        if app.state.gate.waiting == 1:
+            break
+        time.sleep(0.01)
+    started = time.time()
+    call("overflow", "live")
+    call("background", "background")
+    check("http: queue full -> 429", ("overflow", 429) in out, str(out))
+    check("http: background while busy -> immediate 429", ("background", 429) in out and time.time() - started < 2, str(out))
+    r = TestClient(app).post("/forecast", json=make_payload(), headers=auth)
+    check("http: 429 body has code busy and no token", r.status_code == 429 and r.json().get("code") == "busy" and SENTINEL_TOKEN not in r.text)
+    fake.block.set()
+    for t in threads:
+        t.join(10)
+    check("http: running and queued requests complete", ("running", 200) in out and ("queued", 200) in out, str(out))
+
+    class Boom(FakeForecaster):
+        def forecast(self, req):
+            raise RuntimeError("secret " + SENTINEL_TOKEN)
+
+    boom = TestClient(service.create_app(token=SENTINEL_TOKEN, forecaster=Boom(), max_queue=1))
+    r = boom.post("/forecast", json=make_payload(), headers=auth)
+    check("http: inference error -> 500 inference_failed, no leak", r.status_code == 500 and r.json().get("code") == "inference_failed" and SENTINEL_TOKEN not in r.text)
+
+    refused = False
+    try:
+        service.create_app(token="  ", forecaster=FakeForecaster())
+    except RuntimeError as exc:
+        refused = SENTINEL_TOKEN not in str(exc)
+    check("startup: empty token refuses to start", refused)
+
+    os.environ["KRONOS_SERVICE_TOKEN"] = SENTINEL_TOKEN + " \n"
+    padded = TestClient(service.create_app(forecaster=FakeForecaster(), max_queue=1))
+    r = padded.post("/forecast", json=make_payload(), headers=auth)
+    check("http: env token with trailing whitespace/newline is stripped", r.status_code == 200, str(r.status_code))
+    os.environ["KRONOS_SERVICE_TOKEN"] = " \n"
+    blank = False
+    try:
+        service.create_app(forecaster=FakeForecaster())
+    except RuntimeError:
+        blank = True
+    check("startup: whitespace-only env token refuses to start", blank)
+    os.environ["KRONOS_SERVICE_TOKEN"] = SENTINEL_TOKEN
+
+
+def forecaster_tests() -> None:
+    """Real Forecaster.forecast with a stub predictor: per-path summaries, no weights."""
+    try:
+        import numpy  # noqa: F401
+        import pandas as pd
+        import torch  # noqa: F401
+    except Exception as exc:
+        print(f"[SKIP] forecaster tests — {type(exc).__name__}: numpy/pandas/torch not installed")
+        return
+    from forecaster import Forecaster
+
+    class StubPredictor:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def predict_batch(self, df_list, x_list, y_list, pred_len, **_kwargs):
+            out = []
+            for _ in df_list:
+                k = self.calls
+                self.calls += 1
+                rows = [
+                    {
+                        "open": 100.0,
+                        "high": 102.0 + k,
+                        "low": 98.0 - k,
+                        "close": 100.0 + k,
+                        "volume": 1.0,
+                        "amount": 10.0 * (k + 1) + i,
+                    }
+                    for i in range(pred_len)
+                ]
+                out.append(pd.DataFrame(rows, index=y_list[0]))
+            return out
+
+    forecaster = Forecaster(max_batch=2)
+    stub = StubPredictor()
+    forecaster._predictors["mini"] = stub
+    req = validate_forecast(make_payload(paths=3, horizon=4))
+    result = forecaster.forecast(req)
+    # Path k: amounts 10(k+1)+0..3 -> sum 40(k+1)+6.
+    check(
+        "forecaster: quoteVolumeSum = per-path horizon sum of predicted amount",
+        result["quoteVolumeSum"] == [46.0, 86.0, 126.0],
+        str(result["quoteVolumeSum"]),
+    )
+    check(
+        "forecaster: one quoteVolumeSum per path, chunked batches",
+        len(result["quoteVolumeSum"]) == result["paths"] == 3 and stub.calls == 3,
+    )
+    check(
+        "forecaster: price summaries unchanged",
+        result["terminalClose"] == [100.0, 101.0, 102.0]
+        and result["minLow"] == [98.0, 97.0, 96.0]
+        and result["maxHigh"] == [102.0, 103.0, 104.0],
+        str(result),
+    )
+
+
+def main() -> int:
+    download_models_tests()
+    validation_tests()
+    gate_tests()
+    http_tests()
+    forecaster_tests()
+    if failures:
+        print(f"\n{failures} check(s) FAILED")
+        return 1
+    print("\nall checks passed")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
