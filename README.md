@@ -1,5 +1,8 @@
 # kronos-fast-serve
 
+[![CI](https://github.com/varienos/kronos-fast-serve/actions/workflows/ci.yml/badge.svg)](https://github.com/varienos/kronos-fast-serve/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 **KV-cached inference, hardened offline FastAPI microservice, and zero-dependency TypeScript SDK for [shiyu-coder/Kronos](https://github.com/shiyu-coder/Kronos) candlestick foundation models.**
 
 ---

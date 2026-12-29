@@ -6,6 +6,12 @@ readme = "../README.md"
 license = { file = "../LICENSE" }
 requires-python = ">=3.12"
 
+[project.urls]
+Homepage = "https://github.com/varienos/kronos-fast-serve"
+Repository = "https://github.com/varienos/kronos-fast-serve"
+Issues = "https://github.com/varienos/kronos-fast-serve/issues"
+Changelog = "https://github.com/varienos/kronos-fast-serve/blob/main/CHANGELOG.md"
+
 [tool.ruff]
 target-version = "py312"
 line-length = 128

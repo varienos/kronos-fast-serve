@@ -1,5 +1,5 @@
 blank_issues_enabled: false
 contact_links:
   - name: Security Vulnerability Report
-    url: https://docs.github.com/en/code-security/security-advisories/guidance-on-reporting-and-writing-information-about-vulnerabilities/privately-reporting-a-security-vulnerability
-    about: Please use GitHub Private Vulnerability Reporting (Security tab) instead of opening a public issue.
+    url: https://github.com/varienos/kronos-fast-serve/security/advisories/new
+    about: Please use GitHub Private Vulnerability Reporting instead of opening a public issue.

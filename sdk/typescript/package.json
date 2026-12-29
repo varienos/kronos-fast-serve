@@ -4,6 +4,15 @@
   "description": "Zero-dependency TypeScript client, deterministic replay cache, and quantile summary utilities for kronos-fast-serve.",
   "author": "Yiğit Can H.",
   "license": "MIT",
+  "homepage": "https://github.com/varienos/kronos-fast-serve#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/varienos/kronos-fast-serve.git",
+    "directory": "sdk/typescript"
+  },
+  "bugs": {
+    "url": "https://github.com/varienos/kronos-fast-serve/issues"
+  },
   "keywords": [
     "kronos",
     "forecasting",
