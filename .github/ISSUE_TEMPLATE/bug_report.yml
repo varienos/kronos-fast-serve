@@ -1,0 +1,47 @@
+name: Bug Report
+description: Report a bug, parity mismatch, or unexpected error in kronos-fast-serve
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - server (KV-cache / FastAPI / Docker)
+        - sdk/typescript (KronosClient / Store / Forecast Summary)
+        - Documentation / CI
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the bug clearly, including HTTP status codes or error kinds if applicable.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction steps
+      description: Minimal command, payload (redact tokens!), or test case.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: OS/arch, Docker / Python / PyTorch / Node.js version, KRONOS_THREADS, model variant.
+      placeholder: |
+        - OS / Arch:
+        - Python / PyTorch:
+        - Node.js:
+        - Model: mini / small / base
+    validations:
+      required: true
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Verification
+      options:
+        - label: I confirmed no secrets or tokens are included in this report.
+          required: true

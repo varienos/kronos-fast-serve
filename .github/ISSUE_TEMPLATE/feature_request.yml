@@ -1,0 +1,23 @@
+name: Feature Request
+description: Propose an improvement to inference serving, parity tooling, or the SDK
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What real problem does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Outline the API, CLI, or behavior change.
+    validations:
+      required: true
+  - type: textarea
+    id: parity
+    attributes:
+      label: Parity & safety considerations
+      description: Does this affect bit-equal parity with upstream Kronos, offline operation, or request validation?
