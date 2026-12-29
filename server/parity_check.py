@@ -5,12 +5,13 @@ Run inside the service image (same torch build, same KRONOS_THREADS):
     docker run --rm --network none -e KRONOS_THREADS=4 --entrypoint python <image> parity_check.py --model mini
 
 Modes:
-  default      in-process: the service code path (Forecaster.forecast) vs a direct predict_batch call.
-  --url URL    the running service over HTTP (token from KRONOS_SERVICE_TOKEN) vs the direct call.
+  default      in-process: Forecaster.forecast vs direct unmodified predict_batch.
+  --url URL    running HTTP service (token from KRONOS_SERVICE_TOKEN) vs direct call.
 
-Both sides use the same deterministic synthetic 1-minute series, the same seed and
-sample_count=1. Exit code 0 only when the maximum relative terminalClose difference <= 1e-6
-and a repeated identical request is identical.
+Both sides use the same deterministic synthetic 1-minute series, identical torch+numpy
+seeds, identical batch chunking (``max_batch``), and ``sample_count=1``. All four
+output series (``terminalClose``, ``minLow``, ``maxHigh``, ``quoteVolumeSum``) are
+verified for parity and repeat determinism.
 """
 
 from __future__ import annotations
@@ -22,7 +23,10 @@ import os
 import sys
 import urllib.request
 
+from forecaster import DEFAULT_MAX_BATCH
+
 TOLERANCE = 1e-6
+SERIES_KEYS = ("terminalClose", "minLow", "maxHigh", "quoteVolumeSum")
 
 
 def synthetic_bars(count: int, bar_ms: int = 60_000, start_ms: int = 1_764_000_000_000) -> list[list[float]]:
@@ -56,8 +60,9 @@ def build_request(args: argparse.Namespace) -> dict:
     }
 
 
-def direct_terminals(payload: dict) -> list[float]:
-    """Direct KronosPredictor.predict_batch call, independent of forecaster.py."""
+def direct_series(payload: dict, *, max_batch: int = DEFAULT_MAX_BATCH) -> dict[str, list[float]]:
+    """Direct unmodified KronosPredictor.predict_batch call with matching chunking."""
+    import numpy as np
     import pandas as pd
     import torch
 
@@ -77,20 +82,42 @@ def direct_terminals(payload: dict) -> list[float]:
     x_ts = pd.Series(pd.to_datetime([int(r[0]) for r in bars], unit="ms"))
     last = int(bars[-1][0])
     y_ts = pd.Series(pd.to_datetime([last + payload["barMs"] * (i + 1) for i in range(payload["horizon"])], unit="ms"))
-    n = payload["paths"]
+
     torch.manual_seed(payload["seed"])
-    preds = predictor.predict_batch(
-        [frame] * n,
-        [x_ts] * n,
-        [y_ts] * n,
-        pred_len=payload["horizon"],
-        T=payload["temperature"],
-        top_k=payload["topK"],
-        top_p=payload["topP"],
-        sample_count=1,
-        verbose=False,
-    )
-    return [float(df["close"].iloc[-1]) for df in preds]
+    np.random.seed(payload["seed"] % (2**32))
+    terminal: list[float] = []
+    min_low: list[float] = []
+    max_high: list[float] = []
+    quote_volume_sum: list[float] = []
+    remaining = payload["paths"]
+    while remaining > 0:
+        chunk = min(remaining, max_batch)
+        remaining -= chunk
+        preds = predictor.predict_batch(
+            [frame] * chunk,
+            [x_ts] * chunk,
+            [y_ts] * chunk,
+            pred_len=payload["horizon"],
+            T=payload["temperature"],
+            top_k=payload["topK"],
+            top_p=payload["topP"],
+            sample_count=1,
+            verbose=False,
+        )
+        for df in preds:
+            close = df["close"].to_numpy(dtype=float)
+            low = df["low"].to_numpy(dtype=float)
+            high = df["high"].to_numpy(dtype=float)
+            terminal.append(float(close[-1]))
+            min_low.append(float(min(low.min(), close.min())))
+            max_high.append(float(max(high.max(), close.max())))
+            quote_volume_sum.append(float(df["amount"].to_numpy(dtype=float).sum()))
+    return {
+        "terminalClose": terminal,
+        "minLow": min_low,
+        "maxHigh": max_high,
+        "quoteVolumeSum": quote_volume_sum,
+    }
 
 
 def http_forecast(url: str, token: str, payload: dict) -> dict:
@@ -107,7 +134,7 @@ def http_forecast(url: str, token: str, payload: dict) -> dict:
 def max_relative_diff(a: list[float], b: list[float]) -> float:
     if len(a) != len(b):
         return math.inf
-    return max((abs(x - y) / max(abs(y), 1e-12) for x, y in zip(a, b)), default=0.0)
+    return max((abs(x - y) / max(abs(y), 1e-12) for x, y in zip(a, b, strict=True)), default=0.0)
 
 
 def main() -> int:
@@ -117,6 +144,7 @@ def main() -> int:
     parser.add_argument("--horizon", type=int, default=15)
     parser.add_argument("--bars", type=int, default=400)
     parser.add_argument("--seed", type=int, default=20261127)
+    parser.add_argument("--max-batch", type=int, default=int(os.environ.get("KRONOS_MAX_BATCH", str(DEFAULT_MAX_BATCH))))
     parser.add_argument("--url", help="compare a running service (HTTP) instead of the in-process path")
     args = parser.parse_args()
 
@@ -125,29 +153,35 @@ def main() -> int:
         token = os.environ.get("KRONOS_SERVICE_TOKEN", "")
         first = http_forecast(args.url, token, payload)
         second = http_forecast(args.url, token, payload)
-        service_terminals = first["terminalClose"]
-        repeat_equal = first["terminalClose"] == second["terminalClose"] and first["minLow"] == second["minLow"]
         source = f"http {args.url}"
     else:
         from forecaster import Forecaster
         from validation import validate_forecast
 
-        forecaster = Forecaster(threads=int(os.environ.get("KRONOS_THREADS", "4")))
-        req = validate_forecast(payload)
+        forecaster = Forecaster(
+            threads=int(os.environ.get("KRONOS_THREADS", "4")),
+            max_batch=args.max_batch,
+        )
+        req = validate_forecast(payload, available_models=forecaster.available)
         first = forecaster.forecast(req)
         second = forecaster.forecast(req)
-        service_terminals = first["terminalClose"]
-        repeat_equal = first["terminalClose"] == second["terminalClose"] and first["minLow"] == second["minLow"]
         source = "in-process Forecaster.forecast"
 
-    direct = direct_terminals(payload)
-    diff = max_relative_diff(service_terminals, direct)
-    bit_equal = service_terminals == direct
-    print(f"model={args.model} paths={args.paths} horizon={args.horizon} seed={args.seed} threads={os.environ.get('KRONOS_THREADS', '4')}")
+    repeat_equal = all(first[k] == second[k] for k in SERIES_KEYS)
+    direct = direct_series(payload, max_batch=args.max_batch)
+    diffs = {k: max_relative_diff(first[k], direct[k]) for k in SERIES_KEYS}
+    bit_equal = {k: first[k] == direct[k] for k in SERIES_KEYS}
+    worst = max(diffs.values())
+
+    print(
+        f"model={args.model} paths={args.paths} horizon={args.horizon} "
+        f"seed={args.seed} max_batch={args.max_batch} threads={os.environ.get('KRONOS_THREADS', '4')}"
+    )
     print(f"service source: {source}")
-    print(f"max relative terminalClose diff = {diff:.3e} (bit-equal: {bit_equal}); tolerance {TOLERANCE:.0e}")
-    print(f"same request twice identical: {repeat_equal}")
-    ok = diff <= TOLERANCE and repeat_equal
+    for key in SERIES_KEYS:
+        print(f"  {key}: max_rel_diff={diffs[key]:.3e} (bit-equal: {bit_equal[key]})")
+    print(f"same request twice identical (all 4 series): {repeat_equal}")
+    ok = worst <= TOLERANCE and repeat_equal
     print("PARITY OK" if ok else "PARITY FAIL")
     return 0 if ok else 1
 

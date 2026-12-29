@@ -1,0 +1,30 @@
+[project]
+name = "kronos-fast-serve-server"
+version = "0.1.0"
+description = "Bit-equal KV-cached inference and hardened offline FastAPI microservice for Kronos."
+readme = "../README.md"
+license = { file = "../LICENSE" }
+requires-python = ">=3.12"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 128
+# Keep upstream vendored shiyu-coder/Kronos model definition untouched.
+extend-exclude = ["model"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501"]
+
+[tool.ruff.lint.isort]
+known-first-party = [
+    "benchmark",
+    "download_models",
+    "fast_inference",
+    "forecaster",
+    "gate",
+    "main",
+    "model",
+    "parity_check",
+    "validation",
+]

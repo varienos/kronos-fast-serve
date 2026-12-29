@@ -12,6 +12,7 @@ import os
 import sys
 import time
 
+from forecaster import DEFAULT_MAX_BATCH
 from parity_check import max_relative_diff, synthetic_bars
 
 
@@ -23,8 +24,10 @@ def main() -> int:
     parser.add_argument("--paths", type=int, default=30)
     parser.add_argument("--seed", type=int, default=20261127)
     parser.add_argument("--threads", type=int, default=int(os.environ.get("KRONOS_THREADS", "4")))
+    parser.add_argument("--max-batch", type=int, default=DEFAULT_MAX_BATCH)
     args = parser.parse_args()
 
+    import numpy as np
     import pandas as pd
     import torch
 
@@ -51,20 +54,27 @@ def main() -> int:
 
     def run(predictor: KronosPredictor) -> tuple[float, list[float]]:
         torch.manual_seed(args.seed)
+        np.random.seed(args.seed % (2**32))
         t0 = time.perf_counter()
-        preds = predictor.predict_batch(
-            [frame] * args.paths,
-            [x_ts] * args.paths,
-            [y_ts] * args.paths,
-            pred_len=args.horizon,
-            T=1.0,
-            top_k=0,
-            top_p=0.9,
-            sample_count=1,
-            verbose=False,
-        )
+        closes: list[float] = []
+        remaining = args.paths
+        while remaining > 0:
+            chunk = min(remaining, args.max_batch)
+            remaining -= chunk
+            preds = predictor.predict_batch(
+                [frame] * chunk,
+                [x_ts] * chunk,
+                [y_ts] * chunk,
+                pred_len=args.horizon,
+                T=1.0,
+                top_k=0,
+                top_p=0.9,
+                sample_count=1,
+                verbose=False,
+            )
+            closes.extend(float(df["close"].iloc[-1]) for df in preds)
         elapsed = time.perf_counter() - t0
-        return elapsed, [float(df["close"].iloc[-1]) for df in preds]
+        return elapsed, closes
 
     upstream_s, upstream_closes = run(upstream)
     cached_s, cached_closes = run(cached)
@@ -73,11 +83,12 @@ def main() -> int:
     speedup = upstream_s / cached_s if cached_s > 0 else float("inf")
 
     print(
-        f"model={args.model} bars={args.bars} horizon={args.horizon} paths={args.paths} threads={args.threads}"
+        f"model={args.model} bars={args.bars} horizon={args.horizon} "
+        f"paths={args.paths} max_batch={args.max_batch} threads={args.threads}"
     )
     print(f"upstream: {upstream_s:.3f}s")
     print(f"cached:   {cached_s:.3f}s  ({speedup:.2f}x speedup)")
-    print(f"max relative terminalClose diff = {diff:.3e} (bit-equal: {bit_equal})")
+    print(f"exact bit-equal: {bit_equal} | max relative terminalClose diff: {diff:.3e} (tolerance 1e-6)")
     return 0 if diff <= 1e-6 else 1
 
 

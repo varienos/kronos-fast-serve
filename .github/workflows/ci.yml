@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   server-contracts:
     runs-on: ubuntu-latest
@@ -13,10 +16,28 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install lightweight HTTP test deps
-        run: pip install fastapi==0.115.5 httpx==0.28.1
-      - name: Run server contract tests
-        run: python server/test_main.py
+      - name: Install lint and lightweight HTTP test dependencies
+        run: pip install ruff==0.8.4 fastapi==0.115.5 httpx==0.28.1
+      - name: Lint Python server (excluding vendored model/)
+        run: ruff check --config server/pyproject.toml server/
+      - name: Run mandatory validation, gate, and HTTP contract tests
+        run: python server/test_main.py --require-http
+
+  server-cpu-parity:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: server/requirements.txt
+      - name: Install server runtime and HTTP test dependencies
+        run: pip install -r server/requirements.txt httpx==0.28.1
+      - name: Run KV-cache parity tests on random-weight Kronos models
+        run: python server/test_fast_inference.py --require-torch
+      - name: Run full contract + Forecaster tests
+        run: python server/test_main.py --require-http --require-forecaster
 
   typescript-sdk:
     runs-on: ubuntu-latest
@@ -34,7 +55,35 @@ jobs:
         run: npm ci
       - name: Typecheck
         run: npm run typecheck
-      - name: Run tests
+      - name: Run unit tests
         run: npm test
       - name: Build
         run: npm run build
+      - name: Tarball pack & external consumer smoke test
+        run: |
+          TARBALL="$(npm pack --silent)"
+          TMPDIR="$(mktemp -d)"
+          cd "$TMPDIR"
+          npm init -y >/dev/null
+          npm install "$GITHUB_WORKSPACE/sdk/typescript/$TARBALL" >/dev/null
+          node --input-type=module -e '
+            import {
+              KronosClient,
+              createMemoryKronosForecastStore,
+              kronosForecastSeed,
+              summarizeKronosForecast,
+            } from "kronos-fast-serve-sdk";
+            const summary = summarizeKronosForecast({
+              model: "mini", horizon: 15, paths: 2, lastBarOpenMs: 1764000000000,
+              lastClose: 100, terminalClose: [101, 99], minLow: [98, 97], maxHigh: [102, 101], elapsedMs: 1
+            }, "long");
+            if (summary.upShare !== 0.5) throw new Error("unexpected upShare");
+            if (typeof KronosClient !== "function") throw new Error("missing KronosClient");
+            if (typeof createMemoryKronosForecastStore !== "function") throw new Error("missing store");
+            if (!Number.isInteger(kronosForecastSeed({
+              symbol: "BTCUSDT", barMs: 60000, lastBarOpenMs: 1764000000000, horizon: 15, lookback: 400,
+              config: { model: "mini", paths: 10, temperature: 1, topP: 0.9, topK: 0 }
+            }))) throw new Error("bad seed");
+            console.log("tarball consumer smoke OK");
+          '
+          rm -rf "$TMPDIR" "$GITHUB_WORKSPACE/sdk/typescript/$TARBALL"
